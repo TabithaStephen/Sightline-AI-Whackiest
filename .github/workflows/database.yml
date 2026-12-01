@@ -1,0 +1,52 @@
+name: database
+
+on:
+  push:
+    paths: ['database/**', '.github/workflows/database.yml']
+  pull_request:
+    paths: ['database/**', '.github/workflows/database.yml']
+
+defaults:
+  run:
+    working-directory: database
+
+jobs:
+  test:
+    name: tests (${{ matrix.os }}, ${{ matrix.driver }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        driver: ['node:sqlite', 'better-sqlite3']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm run typecheck
+      - run: npm test
+        env:
+          SIGHTLINE_TEST_DRIVER: ${{ matrix.driver }}
+          NODE_NO_WARNINGS: '1'
+
+  electron-smoke:
+    name: electron smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm run build
+      - run: npm install --no-save electron@latest @electron/rebuild
+      - run: npx @electron/rebuild -f -w better-sqlite3
+      - run: npx electron scripts/electron-smoke.cjs
+        env:
+          ELECTRON_RUN_AS_NODE: '1'

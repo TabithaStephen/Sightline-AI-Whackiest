@@ -2,7 +2,10 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Vault, type DeviceKeyProtector, type VaultOptions } from '../src';
+import { Vault, type DeviceKeyProtector, type DriverName, type VaultOptions } from '../src';
+
+/** CI runs the suite twice: node:sqlite and better-sqlite3 (the driver Electron ships). */
+export const TEST_DRIVER = (process.env.SIGHTLINE_TEST_DRIVER ?? 'node:sqlite') as DriverName;
 
 export const FAST_KDF = { N: 2 ** 10, r: 8, p: 1 };
 export const PIN = '482915';
@@ -40,7 +43,7 @@ export function tmpDbPath(): string {
 
 export async function newVault(opts: Partial<VaultOptions> = {}) {
   const clock = new Clock();
-  const vault = Vault.open({ path: ':memory:', driver: 'node:sqlite', kdf: FAST_KDF, now: clock.now, ...opts });
+  const vault = Vault.open({ path: ':memory:', driver: TEST_DRIVER, kdf: FAST_KDF, now: clock.now, ...opts });
   const { profileId, recoveryCode } = await vault.setup({ pin: PIN, profileName: 'Priya' });
   return { vault, clock, profileId, recoveryCode };
 }

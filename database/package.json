@@ -1,6 +1,6 @@
 {
   "name": "@sightline/vault",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Sightline Profile Vault: encrypted on-device SQLite database, approval-gated fill pipeline, activity log and Electron IPC bridge.",
   "private": true,
   "license": "UNLICENSED",
@@ -8,16 +8,30 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./contracts": { "types": "./dist/contracts.d.ts", "default": "./dist/contracts.js" },
-    "./preload": { "types": "./dist/ipc/preload.d.ts", "default": "./dist/ipc/preload.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./preload": {
+      "types": "./dist/ipc/preload.d.ts",
+      "default": "./dist/ipc/preload.js"
+    }
   },
-  "files": ["dist", "schema"],
-  "engines": { "node": ">=20" },
+  "files": [
+    "dist",
+    "schema"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.check.json",
+    "test": "tsx --test \"test/*.test.ts\"",
     "seed:demo": "tsx scripts/seed-demo.ts",
     "schema:dump": "tsx scripts/dump-schema.ts"
   },

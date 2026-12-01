@@ -5,7 +5,7 @@ import {
   createVaultBridge,
 } from '../src/ipc/preload';
 import { registerVaultIpc, RENDERER_METHODS, Vault, vaultChannel } from '../src';
-import { Clock, FAST_KDF, PIN, fakeKeychain, fillDemoProfile, newVault, rejectsWith, tmpDbPath } from './helpers';
+import { Clock, FAST_KDF, PIN, TEST_DRIVER, fakeKeychain, fillDemoProfile, newVault, rejectsWith, tmpDbPath } from './helpers';
 
 const SITE = 'https://www.skybook.in/booking/passenger';
 
@@ -19,7 +19,7 @@ describe('lifecycle & keys', () => {
   });
 
   it('rejects weak PINs', async () => {
-    const vault = Vault.open({ path: ':memory:', driver: 'node:sqlite', kdf: FAST_KDF });
+    const vault = Vault.open({ path: ':memory:', driver: TEST_DRIVER, kdf: FAST_KDF });
     await rejectsWith(vault.setup({ pin: '1234', profileName: 'x' }), 'INVALID_INPUT');
     await rejectsWith(vault.setup({ pin: '111111', profileName: 'x' }), 'INVALID_INPUT');
   });
@@ -78,7 +78,7 @@ describe('lifecycle & keys', () => {
     const path = tmpDbPath();
     const keychain = fakeKeychain();
     let gateCalls = 0;
-    const v1 = Vault.open({ path, driver: 'node:sqlite', kdf: FAST_KDF, deviceProtector: keychain, deviceUnlockGate: async () => { gateCalls++; } });
+    const v1 = Vault.open({ path, driver: TEST_DRIVER, kdf: FAST_KDF, deviceProtector: keychain, deviceUnlockGate: async () => { gateCalls++; } });
     const { recoveryCode } = await v1.setup({ pin: PIN, profileName: 'Priya' });
     await rejectsWith(v1.unlockWithDevice(), 'DEVICE_UNLOCK_UNAVAILABLE');
     await v1.setDeviceUnlock(true);
@@ -88,7 +88,7 @@ describe('lifecycle & keys', () => {
     v1.close();
 
     // Copy of the DB file on a machine without the keychain: PIN alone is useless.
-    const stolen = Vault.open({ path, driver: 'node:sqlite', kdf: FAST_KDF });
+    const stolen = Vault.open({ path, driver: TEST_DRIVER, kdf: FAST_KDF });
     await rejectsWith(stolen.unlockWithPin(PIN), 'DEVICE_UNLOCK_UNAVAILABLE');
     // ...but the recovery code still works (new machine scenario).
     await stolen.recoverWithCode({ recoveryCode, newPin: '730261' });
@@ -97,11 +97,11 @@ describe('lifecycle & keys', () => {
 
   it('survives reopen: migrations are idempotent and data persists', async () => {
     const path = tmpDbPath();
-    const v1 = Vault.open({ path, driver: 'node:sqlite', kdf: FAST_KDF });
+    const v1 = Vault.open({ path, driver: TEST_DRIVER, kdf: FAST_KDF });
     const { profileId } = await v1.setup({ pin: PIN, profileName: 'Priya' });
     v1.setField({ profileId, key: 'identity.given_name', value: 'Priya', source: 'setup' });
     v1.close();
-    const v2 = Vault.open({ path, driver: 'node:sqlite', kdf: FAST_KDF });
+    const v2 = Vault.open({ path, driver: TEST_DRIVER, kdf: FAST_KDF });
     await v2.unlockWithPin(PIN);
     assert.equal(v2.listFields(profileId)[0].display, 'Priya');
     v2.close();
@@ -111,13 +111,15 @@ describe('lifecycle & keys', () => {
 describe('profile vault', () => {
   it('stores values encrypted at rest', async () => {
     const path = tmpDbPath();
-    const vault = Vault.open({ path, driver: 'node:sqlite', kdf: FAST_KDF });
+    const vault = Vault.open({ path, driver: TEST_DRIVER, kdf: FAST_KDF });
     const { profileId } = await vault.setup({ pin: PIN, profileName: 'Me' });
     fillDemoProfile(vault, profileId);
     vault.log({ profileId, stage: 'read', message: 'Hello Priya Raman' });
+    vault.approveSite({ profileId, url: SITE, displayName: 'SkyBook' });
+    vault.startSession({ profileId, url: 'https://www.skyb00k.in/pay' });
     vault.close();
     const raw = readFileSync(path).toString('latin1');
-    for (const secret of ['Priya', 'Raman', 'Z4829173', '9845012345', 'example.com'])
+    for (const secret of ['Priya', 'Raman', 'Z4829173', '9845012345', 'example.com', 'skybook', 'SkyBook', 'skyb00k'])
       assert.ok(!raw.includes(secret), `"${secret}" found in plaintext in the DB file`);
   });
 

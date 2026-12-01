@@ -34,9 +34,9 @@ Then `cd database && npm run build` before running the app, or point TS paths at
 ### Wire it up (main.ts)
 
 ```ts
-import { app, BrowserWindow, ipcMain, safeStorage, systemPreferences } from 'electron';
+import { app, BrowserWindow, ipcMain, powerMonitor, safeStorage, systemPreferences } from 'electron';
 import path from 'node:path';
-import { Vault, registerVaultIpc, electronSafeStorageProtector, touchIdGate } from '@sightline/vault';
+import { Vault, registerVaultIpc, electronSafeStorageProtector, touchIdGate, bindAutoLockToSystem } from '@sightline/vault';
 
 app.whenReady().then(() => {
   const vault = Vault.open({
@@ -47,9 +47,20 @@ app.whenReady().then(() => {
   registerVaultIpc(ipcMain, vault, () => BrowserWindow.getAllWindows(), {
     allowedOrigins: [app.isPackaged ? 'app://sightline' : 'http://localhost:5173'],
   });
+  bindAutoLockToSystem(powerMonitor, vault);   // lock on sleep / screen lock / shutdown
   app.on('before-quit', () => vault.close());
   // vault.pruneActivity(30) after the first unlock, if you want log retention
 });
+```
+
+`electronSafeStorageProtector` returns `null` when the OS keychain is missing or fake (Linux `basic_text`). The vault still works, and `status().warnings` tells the user. Call it after `app.whenReady()`.
+
+**Verify on your machine** (inside real Electron):
+
+```bash
+cd database && npm run build
+npx @electron/rebuild -f -w better-sqlite3
+ELECTRON_RUN_AS_NODE=1 npx electron scripts/electron-smoke.cjs
 ```
 
 `preload.ts`:
@@ -169,6 +180,31 @@ try {
 useEffect(() => vault.onLocked(() => navigate('/unlock')), []);
 ```
 
+### PIN re-check (new in v0.2)
+
+Showing a **sensitive** detail (`revealField`), `exportBackup` and `setDeviceUnlock(true)` need the PIN within the last 60 seconds. Otherwise they reject with `REAUTH_REQUIRED`. Handle it once, generically:
+
+```ts
+async function withPin<T>(action: () => Promise<T>): Promise<T> {
+  try {
+    return await action();
+  } catch (e: any) {
+    if (e.code !== 'REAUTH_REQUIRED') throw e;
+    speak(e.message);                        // "Please enter your PIN again to show your passport number."
+    const pin = await askForPin();           // your PIN dialog
+    await vault.reauthenticate(pin);         // or vault.reauthenticateWithDevice() for Touch ID
+    return action();
+  }
+}
+const passport = await withPin(() => vault.revealField({ profileId, key: 'documents.passport_number' }));
+```
+
+`status().recentlyVerified` tells you whether the window is open. Unlocking with the PIN opens it too.
+
+### Security warnings
+
+Show and speak each line of `status().warnings` on the home and settings screens, for example when the device has no secure keychain.
+
 ### Screen → method map
 
 | Screen (concept §12) | Methods |
@@ -176,6 +212,7 @@ useEffect(() => vault.onLocked(() => navigate('/unlock')), []);
 | App start | `status()` → `initialized ? (unlocked ? home : unlock) : setup` |
 | Setup (Scene 2) | `setup({pin, profileName})` → **show and read aloud `recoveryCode` once** → `getCatalog()` to build the form → `setField({..., source: 'voice' \| 'typed'})` |
 | Unlock | `unlockWithPin`, `unlockWithDevice` (if `status().deviceUnlockEnabled`), `recoverWithCode` |
+| PIN re-check | `reauthenticate(pin)`, `reauthenticateWithDevice()` (see below) |
 | Profile (view/edit/delete) | `listFields(profileId)` (sensitive are pre-masked, `masked: true`), `revealField`, `setField`, `deleteField` |
 | Approved sites | `listSites`, `approveSite`, `revokeSite`, `checkSite` |
 | Fill preview / approval (Scene 5) | `previewFill({sessionId, fieldKeys})` → "I can fill 6 of 8…" → `recordApproval({kind:'fill_batch', …})`, then one `recordApproval({kind:'sensitive_field', fieldKeys:[key]})` per sensitive field |
@@ -209,6 +246,7 @@ useEffect(() => vault.onLocked(() => navigate('/unlock')), []);
 | `APPROVAL_REQUIRED` / `APPROVAL_EXPIRED` / `APPROVAL_USED` / `APPROVAL_DENIED` | Approval gate | Ask the user again |
 | `SESSION_CLOSED` | Page changed | Start a new session |
 | `BACKUP_INVALID` | Wrong passphrase / bad file | Speak message |
+| `REAUTH_REQUIRED` | Sensitive reveal / export / device unlock without a recent PIN | Ask for the PIN, `reauthenticate(pin)`, retry |
 
 ## 4. Branch workflow
 

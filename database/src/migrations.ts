@@ -190,6 +190,77 @@ CREATE INDEX activity_log_ts ON activity_log(profile_id, ts);
 CREATE INDEX activity_log_session ON activity_log(session_id, ts);
 `,
   },
+  {
+    version: 2,
+    name: 'encrypt-site-metadata',
+    // Approved websites and session origins reveal browsing habits, so they are
+    // now encrypted. Exact lookups use a keyed HMAC "blind index" derived from
+    // the data key, so the hash can't be precomputed for known sites.
+    //
+    // Pre-launch upgrade: existing approved sites and fill sessions are cleared
+    // (they cannot be encrypted without the PIN, which migrations don't have).
+    // Profile details, settings and the activity log are untouched.
+    sql: /* sql */ `
+DROP TABLE fills;
+DROP TABLE approvals;
+DROP TABLE fill_sessions;
+DROP TABLE approved_sites;
+
+CREATE TABLE approved_sites (
+  id                 INTEGER PRIMARY KEY,
+  profile_id         TEXT    NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  origin_index       TEXT    NOT NULL,                    -- HMAC-SHA256(index key, origin), hex
+  site_enc           BLOB    NOT NULL,                    -- AES-GCM JSON {scheme,host,port,displayName}
+  include_subdomains INTEGER NOT NULL DEFAULT 0 CHECK (include_subdomains IN (0,1)),
+  approved_at        TEXT    NOT NULL,
+  last_used_at       TEXT,
+  revoked_at         TEXT,
+  UNIQUE (profile_id, origin_index)
+);
+
+CREATE TABLE fill_sessions (
+  id             TEXT PRIMARY KEY,
+  profile_id     TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  site_id        INTEGER REFERENCES approved_sites(id) ON DELETE SET NULL,
+  origin_enc     BLOB NOT NULL,                            -- AES-GCM origin of the page
+  page_title_enc BLOB,
+  status         TEXT NOT NULL CHECK (status IN ('active','completed','abandoned','blocked')),
+  block_reason   TEXT,
+  started_at     TEXT NOT NULL,
+  ended_at       TEXT
+);
+CREATE INDEX fill_sessions_profile ON fill_sessions(profile_id, started_at);
+
+CREATE TABLE approvals (
+  id          TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL REFERENCES fill_sessions(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL CHECK (kind IN ('fill_batch','sensitive_field','final_action','save_detail')),
+  field_keys  TEXT NOT NULL DEFAULT '[]',
+  decision    TEXT NOT NULL CHECK (decision IN ('approved','denied')),
+  method      TEXT NOT NULL CHECK (method IN ('voice','keyboard','tap')),
+  created_at  TEXT NOT NULL,
+  expires_at  TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX approvals_session ON approvals(session_id);
+
+CREATE TABLE fills (
+  id                 INTEGER PRIMARY KEY,
+  session_id         TEXT NOT NULL REFERENCES fill_sessions(id) ON DELETE CASCADE,
+  approval_id        TEXT NOT NULL REFERENCES approvals(id) ON DELETE CASCADE,
+  field_key          TEXT NOT NULL REFERENCES field_catalog(key),
+  page_field_ref     TEXT NOT NULL,
+  page_label         TEXT,
+  previous_value_enc BLOB,
+  status             TEXT NOT NULL CHECK (status IN ('revealed','verified','rejected','undone')),
+  error              TEXT,
+  revealed_at        TEXT NOT NULL,
+  completed_at       TEXT,
+  undone_at          TEXT
+);
+CREATE INDEX fills_session ON fills(session_id);
+`,
+  },
 ];
 
 export function currentVersion(db: SqlDriver): number {

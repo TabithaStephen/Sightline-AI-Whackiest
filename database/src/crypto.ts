@@ -14,7 +14,7 @@
  *
  * Blob layout: [version:1][iv:12][tag:16][ciphertext:n]
  */
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto';
 
 const BLOB_VERSION = 1;
 const IV_LEN = 12;
@@ -29,6 +29,34 @@ export interface KdfParams {
 
 /** ~32 MiB, ~50-100 ms on a laptop. Tests pass a cheaper value. */
 export const DEFAULT_KDF: KdfParams = { N: 2 ** 15, r: 8, p: 1 };
+
+const MAX_SCRYPT_MEMORY = 256 * 1024 * 1024;
+
+/**
+ * Validate scrypt parameters that came from storage or a backup file.
+ * Without this, a crafted backup could ask for gigabytes of memory or hours of
+ * CPU and freeze the app. Returns null if the parameters are unsafe.
+ */
+export function checkKdf(raw: unknown): KdfParams | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const { N, r, p } = raw as Record<string, unknown>;
+  if (![N, r, p].every((v) => Number.isSafeInteger(v))) return null;
+  const n = N as number, rr = r as number, pp = p as number;
+  if (n < 2 ** 10 || n > 2 ** 20 || (n & (n - 1)) !== 0) return null;
+  if (rr < 1 || rr > 16 || pp < 1 || pp > 4) return null;
+  if (128 * n * rr > MAX_SCRYPT_MEMORY) return null;
+  return { N: n, r: rr, p: pp };
+}
+
+/** Key for HMAC blind indexes, derived from the data key. */
+export function deriveIndexKey(dek: Buffer): Buffer {
+  return Buffer.from(hkdfSync('sha256', dek, Buffer.alloc(0), Buffer.from('sightline/blind-index/v1', 'utf8'), KEY_LEN));
+}
+
+/** Deterministic, keyed lookup token for an encrypted value (e.g. a site origin). */
+export function blindIndex(indexKey: Buffer, value: string): string {
+  return createHmac('sha256', indexKey).update(value, 'utf8').digest('hex');
+}
 
 export class DecryptError extends Error {
   constructor() {

@@ -2,8 +2,8 @@
  * Electron MAIN-process wiring. No hard dependency on the `electron` package:
  * pass in the objects you already import in main.ts.
  *
- *   import { app, ipcMain, safeStorage, systemPreferences, BrowserWindow } from 'electron';
- *   import { Vault, registerVaultIpc, electronSafeStorageProtector, touchIdGate } from '@sightline/vault';
+ *   import { app, ipcMain, powerMonitor, safeStorage, systemPreferences, BrowserWindow } from 'electron';
+ *   import { Vault, registerVaultIpc, electronSafeStorageProtector, touchIdGate, bindAutoLockToSystem } from '@sightline/vault';
  *
  *   const vault = Vault.open({
  *     path: path.join(app.getPath('userData'), 'sightline-vault.db'),
@@ -11,6 +11,7 @@
  *     deviceUnlockGate: touchIdGate(systemPreferences),
  *   });
  *   registerVaultIpc(ipcMain, vault, () => BrowserWindow.getAllWindows());
+ *   bindAutoLockToSystem(powerMonitor, vault);
  */
 import { RENDERER_METHODS, VAULT_LOCKED_EVENT, vaultChannel, type IpcResult, type RendererVaultApi } from '../contracts';
 import { toErrorShape, VaultError } from '../errors';
@@ -25,6 +26,12 @@ interface SafeStorageLike {
   isEncryptionAvailable(): boolean;
   encryptString(plain: string): Buffer;
   decryptString(enc: Buffer): string;
+  /** Linux only (Electron >= 25). */
+  getSelectedStorageBackend?(): string;
+}
+interface PowerMonitorLike {
+  on(event: string, listener: () => void): unknown;
+  removeListener(event: string, listener: () => void): unknown;
 }
 interface SystemPreferencesLike {
   canPromptTouchID?(): boolean;
@@ -35,14 +42,51 @@ interface WindowLike {
   webContents: { send(channel: string, ...args: unknown[]): void };
 }
 
-/** OS keychain via Electron safeStorage (Keychain / DPAPI / libsecret). */
-export function electronSafeStorageProtector(safeStorage: SafeStorageLike): DeviceKeyProtector | null {
-  if (!safeStorage.isEncryptionAvailable()) return null;
+export interface KeychainReport {
+  /** True when the OS keychain really protects the device secret. */
+  secure: boolean;
+  backend: string;
+  reason?: string;
+}
+
+/**
+ * On Linux without a running secret service (GNOME Keyring / KWallet),
+ * Electron silently falls back to 'basic_text': a hard-coded password that
+ * protects nothing. Treat that as "no keychain".
+ */
+export function describeKeychain(safeStorage: SafeStorageLike, platform: string = process.platform): KeychainReport {
+  if (!safeStorage.isEncryptionAvailable()) return { secure: false, backend: 'none', reason: 'safeStorage unavailable' };
+  if (platform !== 'linux') return { secure: true, backend: platform === 'darwin' ? 'keychain' : platform === 'win32' ? 'dpapi' : platform };
+  const backend = safeStorage.getSelectedStorageBackend?.() ?? 'unknown';
+  if (backend === 'basic_text' || backend === 'unknown')
+    return { secure: false, backend, reason: 'No Linux secret service (install/start gnome-keyring or kwallet)' };
+  return { secure: true, backend };
+}
+
+/**
+ * OS keychain via Electron safeStorage (Keychain / DPAPI / libsecret).
+ * Returns null when the keychain is missing or weak; the vault then reports a
+ * warning in status().warnings instead of pretending the data is device-bound.
+ * Call after app 'ready' (safeStorage isn't usable before that on Linux).
+ */
+export function electronSafeStorageProtector(safeStorage: SafeStorageLike, platform: string = process.platform): DeviceKeyProtector | null {
+  if (!describeKeychain(safeStorage, platform).secure) return null;
   return {
     name: 'electron-safeStorage',
     protect: (data) => safeStorage.encryptString(data.toString('base64')),
     unprotect: (data) => Buffer.from(safeStorage.decryptString(data), 'base64'),
   };
+}
+
+/**
+ * Lock the vault when the computer sleeps or the screen locks, not only after
+ * inactivity. Pass Electron's powerMonitor (after app 'ready'). Returns an unsubscribe fn.
+ */
+export function bindAutoLockToSystem(powerMonitor: PowerMonitorLike, vault: Pick<Vault, 'lock'>): () => void {
+  const events = ['suspend', 'lock-screen', 'shutdown'];
+  const lock = () => { vault.lock(); };
+  for (const e of events) powerMonitor.on(e, lock);
+  return () => { for (const e of events) powerMonitor.removeListener(e, lock); };
 }
 
 /** macOS Touch ID prompt before device unlock; no-op elsewhere (Windows Hello needs a native module). */
@@ -77,6 +121,8 @@ export function registerVaultIpc(
     unlockWithDevice: () => vault.unlockWithDevice(),
     recoverWithCode: (i) => vault.recoverWithCode(i),
     changePin: (i) => vault.changePin(i),
+    reauthenticate: (pin) => vault.reauthenticate(pin),
+    reauthenticateWithDevice: () => vault.reauthenticateWithDevice(),
     setDeviceUnlock: (e) => vault.setDeviceUnlock(Boolean(e)),
     setAutoLockMinutes: async (m) => vault.setAutoLockMinutes(m),
     lock: async () => vault.lock(),

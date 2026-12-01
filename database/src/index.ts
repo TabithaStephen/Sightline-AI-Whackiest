@@ -4,6 +4,7 @@ export { VaultError, toErrorShape } from './errors';
 export { BUILTIN_FIELDS, NEVER_STORE_AUTOCOMPLETE, type CatalogSeed } from './catalog';
 export { parseSite, looksLike, isSecureEnough } from './domain';
 export { maskValue, normalizeDate } from './values';
+export { checkKdf } from './crypto';
 export { openDatabase, type SqlDriver, type DriverName } from './driver';
 export { MIGRATIONS } from './migrations';
-export { registerVaultIpc, electronSafeStorageProtector, touchIdGate } from './ipc/electron-main';
+export { registerVaultIpc, electronSafeStorageProtector, describeKeychain, bindAutoLockToSystem, touchIdGate, type KeychainReport } from './ipc/electron-main';

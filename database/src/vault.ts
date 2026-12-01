@@ -23,12 +23,12 @@ import type {
   SessionStatus, SetFieldInput, SetupResult, SiteCheck, StartSessionResult, Sensitivity, VaultStatus,
 } from './contracts';
 import {
-  DEFAULT_KDF, DecryptError, decrypt, decryptString, encrypt, generateRecoveryCode, KdfParams, mixKeys,
-  normalizeRecoveryCode, randomKey, scrypt, zero,
+  blindIndex, checkKdf, DEFAULT_KDF, DecryptError, decrypt, decryptString, deriveIndexKey, encrypt,
+  generateRecoveryCode, KdfParams, mixKeys, normalizeRecoveryCode, randomKey, scrypt, zero,
 } from './crypto';
 import type { DriverName, SqlDriver, SqlParam } from './driver';
 import { configureConnection, openDatabase, toBuffer, transaction } from './driver';
-import { hostMatches, isSecureEnough, looksLike, parseSite } from './domain';
+import { hostMatches, isSecureEnough, looksLike, parseSite, type ParsedSite } from './domain';
 import { mapSqlError, VaultError } from './errors';
 import { migrate } from './migrations';
 import { maskValue, normalizeValue, slugify } from './values';
@@ -70,6 +70,10 @@ const MAX_FREE_ATTEMPTS = 5;
 const BASE_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 60 * 60_000;
 const BACKUP_FORMAT = 'sightline-vault-backup';
+const REAUTH_WINDOW_MS = 60_000;
+const MAX_BACKUP_BYTES = 10 * 1024 * 1024;
+const NO_KEYCHAIN_WARNING =
+  'This device has no secure keychain, so only your PIN protects your saved details. Use a longer PIN or passphrase.';
 
 // ── Row shapes ──────────────────────────────────────────────────────────────
 interface MetaRow {
@@ -92,12 +96,17 @@ interface FieldRow {
   field_key: string; value_enc: Uint8Array; sensitivity: Sensitivity; source: FieldSource; updated_at: string;
 }
 interface SessionRow {
-  id: string; profile_id: string; site_id: number | null; scheme: string; host: string; port: string;
+  id: string; profile_id: string; site_id: number | null; origin_enc: Uint8Array;
   status: SessionStatus; block_reason: string | null; started_at: string; ended_at: string | null;
 }
 interface SiteRow {
-  id: number; profile_id: string; scheme: string; host: string; port: string; include_subdomains: number;
-  display_name: string | null; approved_at: string; last_used_at: string | null; revoked_at: string | null;
+  id: number; profile_id: string; origin_index: string; site_enc: Uint8Array; include_subdomains: number;
+  approved_at: string; last_used_at: string | null; revoked_at: string | null;
+}
+/** Decrypted approved site. */
+interface Site extends ParsedSite {
+  id: number; profileId: string; displayName: string | null; includeSubdomains: boolean;
+  approvedAt: string; lastUsedAt: string | null; revokedAt: string | null;
 }
 interface ApprovalRow {
   id: string; session_id: string; kind: ApprovalKind; field_keys: string; decision: 'approved' | 'denied';
@@ -109,6 +118,8 @@ const aad = {
   dekPin: 'dek|pin',
   dekRecovery: 'dek|recovery',
   title: (sessionId: string) => `session|${sessionId}`,
+  sessionOrigin: (sessionId: string) => `session-origin|${sessionId}`,
+  site: (profileId: string, originIndex: string) => `site|${profileId}|${originIndex}`,
   prev: (sessionId: string, ref: string, at: string) => `fill|${sessionId}|${ref}|${at}`,
   log: (ts: string, stage: string) => `log|${ts}|${stage}`,
   backup: 'backup|v1',
@@ -121,6 +132,8 @@ export class Vault {
   private readonly kdf: KdfParams;
   private readonly clock: () => Date;
   private dek: Buffer | null = null;
+  private indexKey: Buffer | null = null;
+  private reauthUntil = 0;
   private lockTimer: NodeJS.Timeout | null = null;
   private lockListeners = new Set<() => void>();
   private catalogCache: Map<string, CatalogEntry> | null = null;
@@ -223,6 +236,8 @@ export class Vault {
       deviceUnlockEnabled: !!m?.dek_wrapped_device,
       lockedUntil,
       autoLockMinutes: m?.auto_lock_minutes ?? 5,
+      recentlyVerified: !!this.dek && this.reauthUntil > this.clock().getTime(),
+      warnings: this.protector ? [] : [NO_KEYCHAIN_WARNING],
     };
   }
 
@@ -240,8 +255,10 @@ export class Vault {
     if (this.lockTimer) clearTimeout(this.lockTimer);
     this.lockTimer = null;
     const wasUnlocked = !!this.dek;
-    zero(this.dek);
+    zero(this.dek, this.indexKey);
     this.dek = null;
+    this.indexKey = null;
+    this.reauthUntil = 0;
     if (wasUnlocked) for (const l of this.lockListeners) l();
     return this.status();
   }
@@ -296,8 +313,7 @@ export class Vault {
       );
       this.insertProfile(profileId, profileName, true, now);
     });
-    this.dek = dek;
-    this.touch();
+    this.setKey(dek, true);
     this.log({ profileId, stage: 'vault', importance: 'key', message: 'Your Sightline profile was created and locked with your PIN.' });
     return { profileId, recoveryCode };
   }
@@ -320,28 +336,49 @@ export class Vault {
       throw new VaultError('RATE_LIMITED', 'Too many wrong attempts. Please wait before trying again.', { retryAt: m.locked_until });
   }
 
-  private unlocked(dek: Buffer): VaultStatus {
-    this.run('UPDATE vault_meta SET failed_unlocks = 0, locked_until = NULL WHERE id = 1');
-    zero(this.dek);
+  /** KDF params stored in vault_meta, validated (a tampered file must not hang the app). */
+  private storedKdf(m: MetaRow): KdfParams {
+    let parsed: unknown = null;
+    try { parsed = JSON.parse(m.kdf_params); } catch { /* fall through */ }
+    const kdf = checkKdf(parsed);
+    if (!kdf) throw new VaultError('INTERNAL', 'The Sightline data file is damaged. Restore from a backup.');
+    return kdf;
+  }
+
+  /** Install a data key. `verified` = the user just proved it's them (PIN, recovery code, biometrics). */
+  private setKey(dek: Buffer, verified: boolean): void {
+    zero(this.dek, this.indexKey);
     this.dek = dek;
+    this.indexKey = deriveIndexKey(dek);
+    this.reauthUntil = verified ? this.clock().getTime() + REAUTH_WINDOW_MS : 0;
     this.touch();
+  }
+
+  private unlocked(dek: Buffer, verified: boolean): VaultStatus {
+    this.run('UPDATE vault_meta SET failed_unlocks = 0, locked_until = NULL WHERE id = 1');
+    this.setKey(dek, verified);
     return this.status();
   }
 
-  async unlockWithPin(pin: string): Promise<VaultStatus> {
-    const m = this.requireMeta();
+  /** Unwrap the data key with a PIN. Wrong PIN counts toward the back-off. */
+  private async unwrapWithPin(m: MetaRow, pin: string): Promise<Buffer> {
     this.checkRateLimit(m);
     const devSecret = await this.deviceSecret(m);
-    const pinKey = await scrypt(String(pin ?? ''), toBuffer(m.pin_salt), JSON.parse(m.kdf_params));
+    const pinKey = await scrypt(String(pin ?? ''), toBuffer(m.pin_salt), this.storedKdf(m));
     const kek = mixKeys(pinKey, devSecret, 'sightline/pin-kek/v1');
     try {
-      return this.unlocked(decrypt(kek, toBuffer(m.dek_wrapped_pin), aad.dekPin));
+      return decrypt(kek, toBuffer(m.dek_wrapped_pin), aad.dekPin);
     } catch (e) {
       if (e instanceof DecryptError) this.registerFailure(m);
       throw e;
     } finally {
       zero(pinKey, kek, devSecret);
     }
+  }
+
+  async unlockWithPin(pin: string): Promise<VaultStatus> {
+    const m = this.requireMeta();
+    return this.unlocked(await this.unwrapWithPin(m, pin), true);
   }
 
   /** Biometric / OS-account unlock. Only works after setDeviceUnlock(true). */
@@ -351,11 +388,47 @@ export class Vault {
       throw new VaultError('DEVICE_UNLOCK_UNAVAILABLE', 'Device unlock is not turned on. Use your PIN.');
     try {
       if (this.gate) await this.gate();
-      return this.unlocked(Buffer.from(await this.protector.unprotect(toBuffer(m.dek_wrapped_device))));
+      // Only a real biometric prompt counts as "the user just proved it's them".
+      return this.unlocked(Buffer.from(await this.protector.unprotect(toBuffer(m.dek_wrapped_device))), !!this.gate);
     } catch (e) {
       if (e instanceof VaultError) throw e;
       throw new VaultError('DEVICE_UNLOCK_UNAVAILABLE', 'Device unlock failed. Use your PIN.');
     }
+  }
+
+  /**
+   * Re-enter the PIN while unlocked. Opens a ~60 s window in which sensitive
+   * details can be shown, a backup exported, or device unlock turned on —
+   * so someone who walks up to an unlocked laptop can't read the passport number.
+   */
+  async reauthenticate(pin: string): Promise<VaultStatus> {
+    this.key();
+    const m = this.requireMeta();
+    const dek = await this.unwrapWithPin(m, pin);
+    zero(dek);
+    this.run('UPDATE vault_meta SET failed_unlocks = 0, locked_until = NULL WHERE id = 1');
+    this.reauthUntil = this.clock().getTime() + REAUTH_WINDOW_MS;
+    this.touch();
+    return this.status();
+  }
+
+  /** Re-check with biometrics. Requires a real prompt (deviceUnlockGate), e.g. Touch ID. */
+  async reauthenticateWithDevice(): Promise<VaultStatus> {
+    this.key();
+    if (!this.gate) throw new VaultError('DEVICE_UNLOCK_UNAVAILABLE', 'Biometric check is not available here. Enter your PIN.');
+    try {
+      await this.gate();
+    } catch {
+      throw new VaultError('BAD_CREDENTIALS', 'The biometric check did not succeed. Enter your PIN.');
+    }
+    this.reauthUntil = this.clock().getTime() + REAUTH_WINDOW_MS;
+    this.touch();
+    return this.status();
+  }
+
+  private requireRecentAuth(what: string): void {
+    if (this.reauthUntil <= this.clock().getTime())
+      throw new VaultError('REAUTH_REQUIRED', `Please enter your PIN again to ${what}.`);
   }
 
   /** Forgot PIN: unlock with the recovery code and set a new PIN. */
@@ -363,7 +436,7 @@ export class Vault {
     const m = this.requireMeta();
     this.checkRateLimit(m);
     this.validatePin(input.newPin);
-    const recKey = await scrypt(normalizeRecoveryCode(String(input.recoveryCode ?? '')), toBuffer(m.recovery_salt), JSON.parse(m.kdf_params));
+    const recKey = await scrypt(normalizeRecoveryCode(String(input.recoveryCode ?? '')), toBuffer(m.recovery_salt), this.storedKdf(m));
     const kek = mixKeys(recKey, null, 'sightline/recovery-kek/v1');
     let dek: Buffer;
     try {
@@ -383,7 +456,7 @@ export class Vault {
       `UPDATE vault_meta SET pin_salt = ?, dek_wrapped_pin = ?, device_secret_protected = ?, dek_wrapped_device = NULL WHERE id = 1`,
       pin.salt, pin.wrapped, devSecretProtected,
     );
-    const status = this.unlocked(dek);
+    const status = this.unlocked(dek, true);
     this.log({ stage: 'vault', importance: 'key', message: 'You used your recovery code and set a new PIN.' });
     return status;
   }
@@ -391,24 +464,12 @@ export class Vault {
   async changePin(input: { oldPin: string; newPin: string }): Promise<void> {
     this.validatePin(input.newPin);
     const m = this.requireMeta();
-    this.checkRateLimit(m);
+    const dek = await this.unwrapWithPin(m, input.oldPin);
     const devSecret = await this.deviceSecret(m);
-    const oldKey = await scrypt(String(input.oldPin ?? ''), toBuffer(m.pin_salt), JSON.parse(m.kdf_params));
-    const oldKek = mixKeys(oldKey, devSecret, 'sightline/pin-kek/v1');
-    let dek: Buffer;
-    try {
-      dek = decrypt(oldKek, toBuffer(m.dek_wrapped_pin), aad.dekPin);
-    } catch (e) {
-      zero(devSecret);
-      if (e instanceof DecryptError) this.registerFailure(m);
-      throw e;
-    } finally {
-      zero(oldKey, oldKek);
-    }
     const pin = await this.wrapWithPin(dek, input.newPin, devSecret);
     zero(devSecret);
     this.run('UPDATE vault_meta SET pin_salt = ?, dek_wrapped_pin = ? WHERE id = 1', pin.salt, pin.wrapped);
-    this.unlocked(dek);
+    this.unlocked(dek, true);
     this.log({ stage: 'vault', importance: 'key', message: 'Your PIN was changed.' });
   }
 
@@ -416,6 +477,7 @@ export class Vault {
     const dek = this.key();
     if (enabled) {
       if (!this.protector) throw new VaultError('DEVICE_UNLOCK_UNAVAILABLE', 'This device has no secure keychain available.');
+      this.requireRecentAuth('turn on device unlock');
       const wrapped = Buffer.from(await this.protector.protect(dek));
       this.run('UPDATE vault_meta SET dek_wrapped_device = ? WHERE id = 1', wrapped);
     } else {
@@ -633,11 +695,15 @@ export class Vault {
       .sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
   }
 
-  /** Explicit "show me my passport number" on the Profile screen. Logged. */
+  /**
+   * Explicit "show me my passport number" on the Profile screen. Logged.
+   * Sensitive details need reauthenticate() in the last ~60 s (REAUTH_REQUIRED otherwise).
+   */
   revealField(input: { profileId: string; key: string }): string {
     this.key();
     const row = this.fieldRow(input.profileId, input.key);
     if (!row) throw new VaultError('NOT_FOUND', 'That detail is not in the profile.');
+    if (row.sensitivity === 'sensitive') this.requireRecentAuth(`show your ${this.entry(input.key).label.toLowerCase()}`);
     const value = this.decryptField(input.profileId, row);
     if (row.sensitivity === 'sensitive')
       this.log({ profileId: input.profileId, stage: 'vault', importance: 'key', fieldKey: input.key, message: `Showed your ${this.entry(input.key).label.toLowerCase()} on screen.` });
@@ -658,19 +724,55 @@ export class Vault {
     }));
   }
 
-  // ── Approved sites ──────────────────────────────────────────────────────
-  private siteFromRow(r: SiteRow): ApprovedSite {
+  // ── Approved sites (stored encrypted; looked up by HMAC blind index) ──────
+  private originIndex(origin: string): string {
+    this.key();
+    return blindIndex(this.indexKey!, origin);
+  }
+
+  private decodeSite(r: SiteRow): Site {
+    const json = decryptString(this.key(), toBuffer(r.site_enc), aad.site(r.profile_id, r.origin_index));
+    const d = JSON.parse(json) as { scheme: ParsedSite['scheme']; host: string; port: string; displayName: string | null };
     return {
-      id: r.id, profileId: r.profile_id, origin: `${r.scheme}://${r.host}${r.port ? `:${r.port}` : ''}`, host: r.host,
-      includeSubdomains: r.include_subdomains === 1, displayName: r.display_name, approvedAt: r.approved_at,
-      lastUsedAt: r.last_used_at, revokedAt: r.revoked_at,
+      id: r.id, profileId: r.profile_id, scheme: d.scheme, host: d.host, port: d.port,
+      origin: `${d.scheme}://${d.host}${d.port ? `:${d.port}` : ''}`, displayName: d.displayName,
+      includeSubdomains: r.include_subdomains === 1, approvedAt: r.approved_at, lastUsedAt: r.last_used_at, revokedAt: r.revoked_at,
     };
+  }
+
+  private siteToPublic(s: Site): ApprovedSite {
+    return {
+      id: s.id, profileId: s.profileId, origin: s.origin, host: s.host, includeSubdomains: s.includeSubdomains,
+      displayName: s.displayName, approvedAt: s.approvedAt, lastUsedAt: s.lastUsedAt, revokedAt: s.revokedAt,
+    };
+  }
+
+  private sitesFor(profileId: string): Site[] {
+    return this.all<SiteRow>('SELECT * FROM approved_sites WHERE profile_id = ?', profileId).map((r) => this.decodeSite(r));
+  }
+
+  /** Insert or update an approved site. Returns its id. */
+  private upsertSite(profileId: string, s: ParsedSite, includeSubdomains: boolean, displayName: string | null, now: string): number {
+    const index = this.originIndex(s.origin);
+    const existing = this.get<SiteRow>('SELECT * FROM approved_sites WHERE profile_id = ? AND origin_index = ?', profileId, index);
+    const name = displayName ?? (existing ? this.decodeSite(existing).displayName : null);
+    const enc = encrypt(this.key(), JSON.stringify({ scheme: s.scheme, host: s.host, port: s.port, displayName: name }), aad.site(profileId, index));
+    if (existing) {
+      this.run('UPDATE approved_sites SET site_enc = ?, include_subdomains = ?, approved_at = ?, revoked_at = NULL WHERE id = ?',
+        enc, includeSubdomains ? 1 : 0, now, existing.id);
+      return existing.id;
+    }
+    return Number(this.run(
+      'INSERT INTO approved_sites (profile_id, origin_index, site_enc, include_subdomains, approved_at) VALUES (?, ?, ?, ?, ?)',
+      profileId, index, enc, includeSubdomains ? 1 : 0, now,
+    ).lastInsertRowid);
   }
 
   listSites(profileId: string): ApprovedSite[] {
     this.key();
-    return this.all<SiteRow>('SELECT * FROM approved_sites WHERE profile_id = ? ORDER BY revoked_at IS NOT NULL, host', profileId)
-      .map((r) => this.siteFromRow(r));
+    return this.sitesFor(profileId)
+      .sort((a, b) => Number(!!a.revokedAt) - Number(!!b.revokedAt) || a.host.localeCompare(b.host))
+      .map((s) => this.siteToPublic(s));
   }
 
   approveSite(input: { profileId: string; url: string; includeSubdomains?: boolean; displayName?: string }): ApprovedSite {
@@ -679,26 +781,19 @@ export class Vault {
     const s = parseSite(input.url);
     if (!s) throw new VaultError('INVALID_INPUT', 'That is not a website address.');
     if (!isSecureEnough(s)) throw new VaultError('INVALID_INPUT', 'Only secure (https) websites can be approved.');
-    const now = this.nowIso();
-    this.run(
-      `INSERT INTO approved_sites (profile_id, scheme, host, port, include_subdomains, display_name, approved_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(profile_id, scheme, host, port) DO UPDATE SET include_subdomains = excluded.include_subdomains,
-         display_name = COALESCE(excluded.display_name, approved_sites.display_name),
-         approved_at = excluded.approved_at, revoked_at = NULL`,
-      input.profileId, s.scheme, s.host, s.port, input.includeSubdomains ? 1 : 0, input.displayName?.trim() || null, now,
-    );
-    this.log({ profileId: input.profileId, stage: 'vault', importance: 'key', message: `Approved ${input.displayName?.trim() || s.host} for filling.` });
-    return this.siteFromRow(this.get<SiteRow>('SELECT * FROM approved_sites WHERE profile_id = ? AND scheme = ? AND host = ? AND port = ?',
-      input.profileId, s.scheme, s.host, s.port)!);
+    const id = this.upsertSite(input.profileId, s, !!input.includeSubdomains, input.displayName?.trim().slice(0, 80) || null, this.nowIso());
+    const site = this.decodeSite(this.get<SiteRow>('SELECT * FROM approved_sites WHERE id = ?', id)!);
+    this.log({ profileId: input.profileId, stage: 'vault', importance: 'key', message: `Approved ${site.displayName ?? s.host} for filling.` });
+    return this.siteToPublic(site);
   }
 
   revokeSite(siteId: number): void {
     this.key();
     const r = this.get<SiteRow>('SELECT * FROM approved_sites WHERE id = ?', siteId);
     if (!r) throw new VaultError('NOT_FOUND', 'Site not found.');
+    const site = this.decodeSite(r);
     this.run('UPDATE approved_sites SET revoked_at = ? WHERE id = ?', this.nowIso(), siteId);
-    this.log({ profileId: r.profile_id, stage: 'vault', importance: 'key', message: `Removed ${r.display_name ?? r.host} from approved sites.` });
+    this.log({ profileId: r.profile_id, stage: 'vault', importance: 'key', message: `Removed ${site.displayName ?? site.host} from approved sites.` });
   }
 
   checkSite(input: { profileId: string; url: string }): SiteCheck {
@@ -706,19 +801,17 @@ export class Vault {
     this.requireProfile(input.profileId);
     const s = parseSite(input.url);
     if (!s) return { status: 'invalid', host: '', origin: '', explanation: 'This is not a normal website, so I won\'t fill anything here.' };
-    const rows = this.all<SiteRow>('SELECT * FROM approved_sites WHERE profile_id = ?', input.profileId);
-    const active = rows.filter((r) => !r.revoked_at);
-    const hit = active.find((r) => r.scheme === s.scheme && r.port === s.port && hostMatches(s.host, r.host, r.include_subdomains === 1));
+    const all = this.sitesFor(input.profileId);
+    const active = all.filter((r) => !r.revokedAt);
+    const hit = active.find((r) => r.scheme === s.scheme && r.port === s.port && hostMatches(s.host, r.host, r.includeSubdomains));
     const base = { host: s.host, origin: s.origin };
-    if (hit && isSecureEnough(s)) {
-      const site = this.siteFromRow(hit);
-      return { ...base, status: 'approved', site, explanation: `${site.displayName ?? s.host} is on your approved list.` };
-    }
+    if (hit && isSecureEnough(s))
+      return { ...base, status: 'approved', site: this.siteToPublic(hit), explanation: `${hit.displayName ?? s.host} is on your approved list.` };
     const imitated = active.find((r) => looksLike(s.host, r.host));
     if (imitated)
-      return { ...base, status: 'lookalike', resembles: imitated.display_name ?? imitated.host,
-        explanation: `Careful: ${s.host} looks like ${imitated.display_name ?? imitated.host}, but it is a different website. I won't fill anything here.` };
-    if (rows.some((r) => r.revoked_at && r.host === s.host))
+      return { ...base, status: 'lookalike', resembles: imitated.displayName ?? imitated.host,
+        explanation: `Careful: ${s.host} looks like ${imitated.displayName ?? imitated.host}, but it is a different website. I won't fill anything here.` };
+    if (all.some((r) => r.revokedAt && r.host === s.host))
       return { ...base, status: 'revoked', explanation: `You removed ${s.host} from your approved sites, so I won't fill anything here.` };
     if (!isSecureEnough(s))
       return { ...base, status: 'insecure', explanation: `${s.host} is not using a secure connection, so I won't fill anything here.` };
@@ -727,8 +820,9 @@ export class Vault {
 
   // ── Fill sessions ───────────────────────────────────────────────────────
   private sessionFromRow(r: SessionRow): FillSession {
+    const origin = decryptString(this.key(), toBuffer(r.origin_enc), aad.sessionOrigin(r.id));
     return {
-      id: r.id, profileId: r.profile_id, origin: `${r.scheme}://${r.host}${r.port ? `:${r.port}` : ''}`, host: r.host,
+      id: r.id, profileId: r.profile_id, origin, host: parseSite(origin)?.host ?? '',
       status: r.status, blockReason: r.block_reason, startedAt: r.started_at, endedAt: r.ended_at,
     };
   }
@@ -744,7 +838,7 @@ export class Vault {
     const r = this.sessionRow(sessionId);
     if (r.status === 'blocked') throw new VaultError('SITE_NOT_APPROVED', 'Filling is blocked on this website.');
     if (r.status !== 'active') throw new VaultError('SESSION_CLOSED', 'This form session has ended.');
-    const site = r.site_id ? this.get<SiteRow>('SELECT * FROM approved_sites WHERE id = ?', r.site_id) : undefined;
+    const site = r.site_id ? this.get<SiteRow>('SELECT revoked_at FROM approved_sites WHERE id = ?', r.site_id) : undefined;
     if (!site || site.revoked_at) throw new VaultError('SITE_NOT_APPROVED', 'This website is no longer approved.');
     return r;
   }
@@ -753,15 +847,14 @@ export class Vault {
   startSession(input: { profileId: string; url: string; pageTitle?: string }): StartSessionResult {
     const dek = this.key();
     const check = this.checkSite(input);
-    const s = parseSite(input.url);
     const id = randomUUID();
     const now = this.nowIso();
     const approved = check.status === 'approved';
     this.tx(() => {
       this.run(
-        `INSERT INTO fill_sessions (id, profile_id, site_id, scheme, host, port, page_title_enc, status, block_reason, started_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        id, input.profileId, approved ? check.site!.id : null, s?.scheme ?? 'invalid', s?.host ?? '', s?.port ?? '',
+        `INSERT INTO fill_sessions (id, profile_id, site_id, origin_enc, page_title_enc, status, block_reason, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, input.profileId, approved ? check.site!.id : null, encrypt(dek, check.origin, aad.sessionOrigin(id)),
         input.pageTitle ? encrypt(dek, input.pageTitle.slice(0, 300), aad.title(id)) : null,
         approved ? 'active' : 'blocked', approved ? null : check.status, now,
       );
@@ -1057,6 +1150,7 @@ export class Vault {
   /** Passphrase-encrypted JSON. Excludes sessions and the activity log. */
   async exportBackup(passphrase: string): Promise<string> {
     this.key();
+    this.requireRecentAuth('export a backup');
     if (typeof passphrase !== 'string' || passphrase.length < 8)
       throw new VaultError('INVALID_INPUT', 'Use a backup passphrase of at least 8 characters.');
     const payload = {
@@ -1080,14 +1174,20 @@ export class Vault {
   /** Replaces all profiles with the backup's contents. Vault must be set up and unlocked. */
   async importBackup(input: { backup: string; passphrase: string }): Promise<void> {
     const dek = this.key();
+    const notBackup = () => new VaultError('BACKUP_INVALID', 'That is not a Sightline backup file.');
+    if (typeof input.backup !== 'string' || input.backup.length > MAX_BACKUP_BYTES) throw notBackup();
     let env: any;
     try {
       env = JSON.parse(input.backup);
     } catch {
-      throw new VaultError('BACKUP_INVALID', 'That is not a Sightline backup file.');
+      throw notBackup();
     }
-    if (env?.format !== BACKUP_FORMAT || env.version !== 1) throw new VaultError('BACKUP_INVALID', 'That is not a Sightline backup file.');
-    const k = await scrypt(String(input.passphrase ?? ''), Buffer.from(env.salt, 'base64'), env.kdf);
+    if (env?.format !== BACKUP_FORMAT || env.version !== 1) throw notBackup();
+    // The file chooses its own scrypt cost; refuse anything that could freeze the app.
+    const kdf = checkKdf(env.kdf);
+    const salt = typeof env.salt === 'string' ? Buffer.from(env.salt, 'base64') : Buffer.alloc(0);
+    if (!kdf || salt.length < 16 || salt.length > 64 || typeof env.data !== 'string') throw notBackup();
+    const k = await scrypt(String(input.passphrase ?? ''), salt, kdf);
     let payload: any;
     try {
       payload = JSON.parse(decryptString(k, Buffer.from(env.data, 'base64'), aad.backup));
@@ -1096,6 +1196,7 @@ export class Vault {
     } finally {
       zero(k);
     }
+    validateBackupPayload(payload);
     const now = this.nowIso();
     this.tx(() => {
       for (const c of payload.customCatalog ?? []) {
@@ -1119,13 +1220,10 @@ export class Vault {
             p.id, e.key, encrypt(dek, normalizeValue(e, f.value), aad.field(p.id, e.key)), sens, now, now,
           );
         }
-        for (const s of p.sites ?? []) {
-          const ps = parseSite(s.origin);
+        for (const site of p.sites ?? []) {
+          const ps = parseSite(site.origin);
           if (!ps || !isSecureEnough(ps)) continue;
-          this.run(
-            `INSERT OR IGNORE INTO approved_sites (profile_id, scheme, host, port, include_subdomains, display_name, approved_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            p.id, ps.scheme, ps.host, ps.port, s.includeSubdomains ? 1 : 0, s.displayName ?? null, now,
-          );
+          this.upsertSite(p.id, ps, !!site.includeSubdomains, site.displayName ?? null, now);
         }
       });
     });
@@ -1144,5 +1242,29 @@ export class Vault {
     });
     this.catalogCache = null;
     this.db.exec('VACUUM');
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Shape-check a decrypted backup before touching the database. */
+function validateBackupPayload(payload: any): void {
+  const bad = (why: string) => new VaultError('BACKUP_INVALID', `The backup file is damaged (${why}).`);
+  if (!payload || typeof payload !== 'object') throw bad('no data');
+  const profiles = payload.profiles;
+  if (!Array.isArray(profiles) || profiles.length < 1 || profiles.length > 20) throw bad('profiles');
+  for (const p of profiles) {
+    if (typeof p?.id !== 'string' || !UUID_RE.test(p.id)) throw bad('profile id');
+    if (typeof p.displayName !== 'string' || !p.displayName.trim() || p.displayName.length > 60) throw bad('profile name');
+    if (!Array.isArray(p.fields ?? []) || (p.fields ?? []).length > 500) throw bad('details');
+    for (const f of p.fields ?? []) if (typeof f?.key !== 'string' || typeof f.value !== 'string') throw bad('detail');
+    if (!Array.isArray(p.sites ?? []) || (p.sites ?? []).length > 500) throw bad('sites');
+    for (const site of p.sites ?? []) if (typeof site?.origin !== 'string') throw bad('site');
+  }
+  const custom = payload.customCatalog ?? [];
+  if (!Array.isArray(custom) || custom.length > 500) throw bad('custom details');
+  for (const c of custom) {
+    if (typeof c?.key !== 'string' || typeof c.label !== 'string' || c.label.length > 80) throw bad('custom detail');
+    if (!['identity', 'contact', 'address', 'travel', 'emergency', 'custom'].includes(c.category)) throw bad('custom category');
   }
 }

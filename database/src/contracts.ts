@@ -27,7 +27,7 @@ export type VaultErrorCode =
   | 'NOT_INITIALIZED' | 'ALREADY_INITIALIZED' | 'LOCKED' | 'BAD_CREDENTIALS' | 'RATE_LIMITED'
   | 'DEVICE_UNLOCK_UNAVAILABLE' | 'NEVER_STORE' | 'SENSITIVITY_FLOOR' | 'NOT_FOUND' | 'INVALID_INPUT'
   | 'SITE_NOT_APPROVED' | 'SESSION_CLOSED' | 'APPROVAL_REQUIRED' | 'APPROVAL_DENIED'
-  | 'APPROVAL_EXPIRED' | 'APPROVAL_USED' | 'BACKUP_INVALID' | 'INTERNAL';
+  | 'APPROVAL_EXPIRED' | 'APPROVAL_USED' | 'BACKUP_INVALID' | 'REAUTH_REQUIRED' | 'INTERNAL';
 
 export interface VaultErrorShape {
   code: VaultErrorCode;
@@ -44,6 +44,10 @@ export interface VaultStatus {
   deviceUnlockEnabled: boolean;    // user turned on biometric/device unlock
   lockedUntil: string | null;      // brute-force back-off
   autoLockMinutes: number;
+  /** True for ~60 s after the PIN (or biometrics) was entered. Needed to reveal sensitive data. */
+  recentlyVerified: boolean;
+  /** Plain-language security warnings to show and speak, e.g. no OS keychain on this device. */
+  warnings: string[];
 }
 
 export interface SetupResult {
@@ -274,6 +278,10 @@ export interface RendererVaultApi {
   unlockWithDevice(): Promise<VaultStatus>;
   recoverWithCode(input: { recoveryCode: string; newPin: string }): Promise<VaultStatus>;
   changePin(input: { oldPin: string; newPin: string }): Promise<void>;
+  /** Re-enter the PIN before revealField (sensitive), exportBackup or turning on device unlock. */
+  reauthenticate(pin: string): Promise<VaultStatus>;
+  /** Same, using biometrics (only when the app provides a biometric prompt). */
+  reauthenticateWithDevice(): Promise<VaultStatus>;
   setDeviceUnlock(enabled: boolean): Promise<VaultStatus>;
   setAutoLockMinutes(minutes: number): Promise<VaultStatus>;
   lock(): Promise<VaultStatus>;
@@ -287,6 +295,7 @@ export interface RendererVaultApi {
   getCatalog(): Promise<CatalogEntry[]>;
   addCustomField(input: CustomFieldInput): Promise<CatalogEntry>;
   listFields(profileId: string): Promise<DisplayField[]>;
+  /** Sensitive details need reauthenticate() within the last ~60 s, else REAUTH_REQUIRED. */
   revealField(input: { profileId: string; key: string }): Promise<string>;
   setField(input: SetFieldInput): Promise<DisplayField>;
   deleteField(input: { profileId: string; key: string }): Promise<void>;
@@ -306,6 +315,7 @@ export interface RendererVaultApi {
   getSettings(profileId: string): Promise<AccessibilitySettings>;
   updateSettings(input: { profileId: string; patch: Partial<AccessibilitySettings> }): Promise<AccessibilitySettings>;
 
+  /** Needs reauthenticate() within the last ~60 s. */
   exportBackup(passphrase: string): Promise<string>;
   importBackup(input: { backup: string; passphrase: string }): Promise<void>;
   wipe(input: { confirm: 'DELETE EVERYTHING' }): Promise<void>;
@@ -313,6 +323,7 @@ export interface RendererVaultApi {
 
 export const RENDERER_METHODS = [
   'status', 'setup', 'unlockWithPin', 'unlockWithDevice', 'recoverWithCode', 'changePin',
+  'reauthenticate', 'reauthenticateWithDevice',
   'setDeviceUnlock', 'setAutoLockMinutes', 'lock',
   'listProfiles', 'getDefaultProfileId', 'createProfile', 'renameProfile', 'deleteProfile',
   'getCatalog', 'addCustomField', 'listFields', 'revealField', 'setField', 'deleteField',
