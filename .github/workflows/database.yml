@@ -19,6 +19,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         driver: ['node:sqlite', 'better-sqlite3']
+        # macOS runners are scarce on the free tier. The app ships better-sqlite3,
+        # so macOS runs only that driver; node:sqlite is covered on Linux/Windows.
+        exclude:
+          - os: macos-latest
+            driver: 'node:sqlite'
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -38,6 +44,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
