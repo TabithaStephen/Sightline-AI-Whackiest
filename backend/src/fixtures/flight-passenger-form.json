@@ -1,0 +1,60 @@
+{
+  "scenario": "Simulated flight booking — passenger details page",
+  "simulated": true,
+  "disclaimer": "This is demo data for the Sightline hackathon demo. It is not a real airline, and no real flights, prices, availability or bookings are involved.",
+  "page": {
+    "title": "Passenger details — SkyRoute Airways (demo)",
+    "url": "https://demo.sightline.local/booking/passengers",
+    "headings": [
+      "Passenger details",
+      "Contact information",
+      "Travel document",
+      "Preferences"
+    ],
+    "sections": [
+      {
+        "heading": "Passenger details",
+        "text": "Enter the passenger's name exactly as it appears on their travel document."
+      },
+      {
+        "heading": "Contact information",
+        "text": "We will send the booking confirmation and any schedule changes to these details."
+      },
+      {
+        "heading": "Travel document",
+        "text": "Required for international travel. Please provide your passport details using the designated fields."
+      },
+      {
+        "heading": "Preferences",
+        "text": "Optional. Seat and meal selections are subject to availability."
+      }
+    ],
+    "buttons": ["Back to flight selection", "Continue to payment"],
+    "formName": "passenger-details"
+  },
+  "fields": [
+    { "id": "pax-title", "label": "Title", "inputType": "select", "required": true,
+      "options": [ { "value": "mr", "label": "Mr" }, { "value": "mrs", "label": "Mrs" }, { "value": "ms", "label": "Ms" }, { "value": "dr", "label": "Dr" } ] },
+    { "id": "pax-first", "label": "First name", "name": "firstName", "inputType": "text", "required": true, "autocomplete": "given-name" },
+    { "id": "pax-last", "label": "Last name", "name": "lastName", "inputType": "text", "required": true, "autocomplete": "family-name" },
+    { "id": "pax-dob", "label": "Date of birth", "name": "dob", "inputType": "date", "required": true },
+    { "id": "pax-nationality", "label": "Nationality", "inputType": "text", "required": true },
+    { "id": "pax-email", "label": "Email address", "name": "email", "inputType": "email", "required": true, "autocomplete": "email" },
+    { "id": "pax-phone", "label": "Mobile number", "name": "phone", "inputType": "tel", "required": true, "autocomplete": "tel" },
+    { "id": "pax-passport", "label": "Passport number", "name": "passportNo", "inputType": "text", "required": true,
+      "ariaDescription": "As printed on the photo page of your passport" },
+    { "id": "pax-passport-exp", "label": "Passport expiry date", "name": "passportExpiry", "inputType": "date", "required": true },
+    { "id": "pax-emergency-name", "label": "Emergency contact name", "inputType": "text", "required": false },
+    { "id": "pax-emergency-phone", "label": "Emergency contact number", "inputType": "tel", "required": false },
+    { "id": "pax-seat", "label": "Seat preference", "inputType": "select", "required": false,
+      "options": [ { "value": "aisle", "label": "Aisle" }, { "value": "window", "label": "Window" }, { "value": "middle", "label": "Middle" }, { "value": "none", "label": "No preference" } ] },
+    { "id": "pax-meal", "label": "Meal preference", "inputType": "select", "required": false,
+      "options": [ { "value": "standard", "label": "Standard" }, { "value": "vegetarian", "label": "Vegetarian" }, { "value": "vegan", "label": "Vegan" }, { "value": "none", "label": "No meal" } ] },
+    { "id": "pax-ff", "label": "Frequent flyer number", "inputType": "text", "required": false },
+    { "id": "pax-assistance", "label": "Special assistance", "inputType": "text", "required": false,
+      "placeholder": "Tell us if you need help at the airport" },
+    { "id": "card-number", "label": "Card number", "inputType": "text", "required": false, "autocomplete": "cc-number" },
+    { "id": "card-cvv", "label": "CVV", "inputType": "text", "required": false, "maxLength": 4 },
+    { "id": "account-password", "label": "Create a password", "inputType": "password", "required": false }
+  ]
+}

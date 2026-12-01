@@ -1,0 +1,37 @@
+{
+  "id": "demo-traveller",
+  "identity": {
+    "titleHonorific": "Ms",
+    "fullName": "Priya Raman",
+    "firstName": "Priya",
+    "lastName": "Raman",
+    "dateOfBirth": "1991-04-17",
+    "gender": "Female",
+    "nationality": "Indian"
+  },
+  "contact": {
+    "email": "priya.raman@example.com",
+    "phone": "+91 98200 11234"
+  },
+  "address": {
+    "line1": "14 Juhu Lane",
+    "city": "Mumbai",
+    "state": "Maharashtra",
+    "postalCode": "400049",
+    "country": "India"
+  },
+  "travel": {
+    "homeAirport": "BOM",
+    "seatPreference": "Aisle",
+    "frequentFlyerNumber": "AI7741920",
+    "assistanceNeeds": "Guide to the gate"
+  },
+  "emergencyContact": {
+    "name": "Anil Raman",
+    "phone": "+91 98200 55678"
+  },
+  "documents": {
+    "passportNumber": "Z4821907",
+    "passportExpiry": "2031-08-02"
+  }
+}
