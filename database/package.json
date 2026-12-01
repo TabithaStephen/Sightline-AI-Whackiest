@@ -1,6 +1,6 @@
 {
   "name": "@sightline/vault",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Sightline Profile Vault: encrypted on-device SQLite database, approval-gated fill pipeline, activity log and Electron IPC bridge.",
   "private": true,
   "license": "UNLICENSED",
@@ -36,7 +36,7 @@
     "schema:dump": "tsx scripts/dump-schema.ts"
   },
   "dependencies": {
-    "better-sqlite3": "^12.2.0"
+    "better-sqlite3": "^13.0.3"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",

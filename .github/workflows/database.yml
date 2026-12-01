@@ -45,8 +45,8 @@ jobs:
           node-version: 22
       - run: npm install
       - run: npm run build
-      - run: npm install --no-save electron@latest @electron/rebuild
-      - run: npx @electron/rebuild -f -w better-sqlite3
+      # better-sqlite3 v13 is N-API: the same binary must load in Electron with no rebuild.
+      - run: npm install --no-save electron@latest
       - run: npx electron scripts/electron-smoke.cjs
         env:
           ELECTRON_RUN_AS_NODE: '1'

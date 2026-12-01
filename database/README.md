@@ -54,11 +54,7 @@ npm run seed:demo -- ./sightline-demo.db 482915 http://localhost:5173
 npm run schema:dump             # regenerate schema/schema.sql
 ```
 
-For Electron, rebuild the native module against Electron's Node ABI:
-
-```bash
-npx @electron/rebuild -f -w better-sqlite3
-```
+better-sqlite3 v13 is built on N-API and ships prebuilt binaries, so it works in Electron **without** `@electron/rebuild` and without C++ build tools. (v12 and older had to be rebuilt for every Electron version and don't compile against Electron 45.)
 
 If better-sqlite3 cannot be loaded, the vault falls back to Node's built-in `node:sqlite` (Node ≥ 22.5). The two drivers are interchangeable here.
 
@@ -67,7 +63,7 @@ If better-sqlite3 cannot be loaded, the vault falls back to Node's built-in `nod
 `.github/workflows/database.yml` runs on every push that touches `database/`:
 
 - the full test suite on **Windows, macOS and Linux**, once with each driver;
-- an **Electron smoke test** (`scripts/electron-smoke.cjs`) that rebuilds better-sqlite3 for Electron and runs the vault inside Electron's own runtime, which is how the real app runs it.
+- an **Electron smoke test** (`scripts/electron-smoke.cjs`) that runs the vault inside the latest Electron's own runtime, with no native rebuild, which is how the real app runs it.
 
 Results are in the repo's **Actions** tab.
 

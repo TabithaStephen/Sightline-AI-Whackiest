@@ -1,10 +1,10 @@
 /**
- * Smoke test inside Electron's own Node runtime, with better-sqlite3 rebuilt
- * for Electron's ABI. Proves the vault loads and works the way the real app
- * will run it.
+ * Smoke test inside Electron's own Node runtime. better-sqlite3 v13 is built on
+ * N-API, so the binary npm installs must load in Electron without a rebuild.
+ * Proves the vault loads and works the way the real app will run it.
  *
  *   npm run build
- *   npx @electron/rebuild -f -w better-sqlite3
+ *   npm install --no-save electron
  *   ELECTRON_RUN_AS_NODE=1 npx electron scripts/electron-smoke.cjs
  */
 const assert = require('node:assert/strict');

@@ -31,6 +31,8 @@ Monorepo layout (suggested once branches merge):
 
 Then `cd database && npm run build` before running the app, or point TS paths at `database/src`.
 
+**Native module:** the vault uses `better-sqlite3` **v13**, which is N-API based. Don't add `electron-rebuild` / `@electron/rebuild` for it, and don't pin it to v12: v12 doesn't build against current Electron. If you use a bundler (Vite/webpack) for the main process, mark `better-sqlite3` as **external**.
+
 ### Wire it up (main.ts)
 
 ```ts
@@ -59,7 +61,7 @@ app.whenReady().then(() => {
 
 ```bash
 cd database && npm run build
-npx @electron/rebuild -f -w better-sqlite3
+npm install --no-save electron
 ELECTRON_RUN_AS_NODE=1 npx electron scripts/electron-smoke.cjs
 ```
 
